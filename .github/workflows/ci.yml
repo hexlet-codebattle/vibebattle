@@ -80,6 +80,7 @@ jobs:
             type=sha,format=long
 
       - name: Build and push image
+        id: publish
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -87,3 +88,12 @@ jobs:
           push: true
           tags: ${{ steps.image.outputs.tags }}
           labels: ${{ steps.image.outputs.labels }}
+
+      - name: Verify the published platforms
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}@${{ steps.publish.outputs.digest }}
+        run: |
+          docker buildx imagetools inspect --raw "$IMAGE" | jq -e '
+            any(.manifests[]; .platform.os == "linux" and .platform.architecture == "amd64") and
+            any(.manifests[]; .platform.os == "linux" and .platform.architecture == "arm64")
+          '
