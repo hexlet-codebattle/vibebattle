@@ -1,0 +1,9 @@
+{
+  "defaultAction": "SCMP_ACT_ALLOW",
+  "syscalls": [
+    {
+      "names": ["clone", "clone3", "fork", "vfork", "socket", "socketpair", "unshare", "setns", "mount", "umount2", "pivot_root", "bpf", "ptrace", "process_vm_readv", "process_vm_writev", "perf_event_open", "userfaultfd", "io_uring_setup", "io_uring_enter", "io_uring_register"],
+      "action": "SCMP_ACT_ERRNO"
+    }
+  ]
+}

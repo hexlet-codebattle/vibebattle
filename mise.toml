@@ -1,0 +1,47 @@
+[tools]
+rust = "1.100.0"
+
+[tasks.build]
+description = "Build the release binary"
+run = "cargo build --locked --release"
+
+[tasks.start]
+description = "Start the isolated VibeBattle runner"
+run = "bash scripts/start.sh"
+
+[tasks.match]
+description = "Run a four-player Depot Dash match and download its replay"
+run = "bash scripts/match.sh"
+
+[tasks.match-snakes]
+description = "Run a four-player Snake Arena match in sandboxes and download its replay"
+env = { VIBE_GAME = "snakes" }
+run = "bash scripts/match.sh"
+
+[tasks.simulate]
+description = "Play built-in bots without sandboxes: mise run simulate -- [snakes|depot_dash] [seed] [out.vibe]"
+run = "cargo run --locked --release -- --simulate"
+
+[tasks.wasm-build]
+description = "Compile the Rust browser replay decoder to WebAssembly"
+run = """
+rustup target add wasm32-unknown-unknown
+cargo rustc --locked --release --lib --crate-type cdylib --target wasm32-unknown-unknown
+"""
+
+[tasks.wasm]
+description = "Build the browser replay decoder into target/viewer"
+depends = ["wasm-build"]
+run = "wasm-bindgen --target web --no-typescript --out-dir target/viewer target/wasm32-unknown-unknown/release/vibebattle.wasm"
+
+[tasks.test]
+description = "Run the Rust tests"
+run = "cargo test --locked"
+
+[tasks.fmt-check]
+description = "Check Rust formatting"
+run = "cargo fmt --all -- --check"
+
+[tasks.lint]
+description = "Run Clippy on all native targets"
+run = "cargo clippy --locked --all-targets -- -D warnings"
