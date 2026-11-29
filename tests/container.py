@@ -9,11 +9,13 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 TOKEN = "integration-test-token-kept-out-of-python"
 URL = "http://127.0.0.1:4007"
 MATCH = "/internal/v1/matches/"
 REPLAY = "/internal/v1/timeline/decode"
+GAMES = {"depot_dash": ("depot-dash-v1", 1), "snakes": ("snakes-v1", 2)}
 LIMITS = {
     "max_source_lines": 100,
     "max_source_bytes": 65536,
@@ -62,12 +64,11 @@ def decide(observation):
     return {"move": "wait"}
 """
 
-SOURCES = [
-    ISOLATED,
-    'def decide(observation):\n    return {"move": "east"}',
-    'def decide(observation):\n    return {"move": "south"}',
-    'def decide(observation):\n    return {"move": "north"}',
-]
+def constant_move(move):
+    return f'def decide(observation):\n    return {{"move": {move!r}}}'
+
+
+SOURCES = [ISOLATED, *map(constant_move, ("east", "south", "north"))]
 
 
 def request(path, payload=None):
@@ -81,7 +82,7 @@ def request(path, payload=None):
         return json.loads(data) if data else None
 
 
-def match(match_id, sources, *, sandbox=False):
+def match(match_id, sources, *, game="depot_dash", sandbox=False):
     seats = [
         {
             "seat": i,
@@ -100,7 +101,7 @@ def match(match_id, sources, *, sandbox=False):
     spec = {
         "task": {"id": "1", "version": 1},
         "mode": "sandbox" if sandbox else "ranked",
-        "game": {"name": "depot_dash", "rules_version": 1, "engine_version": "depot-dash-v1"},
+        "game": {"name": game, "rules_version": 1, "engine_version": GAMES[game][0]},
         "scenario": {
             "key": "sandbox_reference" if sandbox else "ranked",
             "seed": "42",
@@ -113,22 +114,59 @@ def match(match_id, sources, *, sandbox=False):
     return request(MATCH + str(match_id), json.dumps(spec).encode())
 
 
-def verify_replay(outcome):
+def verify_replay(outcome, game):
     result = outcome["result"]
     recording = outcome["recording"]
     data = base64.b64decode(recording["data"], validate=True)
+    engine, version = GAMES[game]
+    assert recording["format_version"] == version, outcome
     assert len(data) == recording["size_bytes"], outcome
     assert hashlib.sha256(data).hexdigest() == recording["sha256"], outcome
     replay = request(REPLAY, data)
+    assert (replay["game"], replay["engine"]) == (game, engine), replay
+    assert replay["turns"] == result["turns_played"], replay
     assert replay["placements"] == result["placements"], (outcome, replay)
     assert sorted(placement["seat"] for placement in result["placements"]) == [1, 2, 3, 4]
+    return replay
 
 
-def verify_good(outcome):
+def verify_good(outcome, *, game="depot_dash", turns=60):
     assert outcome["status"] == "completed", outcome
     assert outcome["result"]["faults"] == [], outcome
-    assert outcome["result"]["turns_played"] == 60, outcome
-    verify_replay(outcome)
+    assert outcome["result"]["turns_played"] == turns, outcome
+    return verify_replay(outcome, game)
+
+
+def verify_depot_dash():
+    template = Path(__file__).with_name("depot_dash.py").read_text(encoding="utf-8")
+    sources = [
+        template + f"\nSTRATEGY = {name!r}\n"
+        for name in ("collector", "banker", "bonus", "value")
+    ]
+    first = match(6, sources)
+    second = match(7, sources[1:] + sources[:1])
+    for outcome, winner in ((first, 3), (second, 4)):
+        replay = verify_good(outcome)
+        placements = replay["placements"]
+        assert [seat["seat"] for seat in placements if seat["place"] == 1] == [winner], placements
+        assert placements[0]["score"] > 0, placements
+        print(f"Depot Dash match {outcome['match_id']}: {placements}")
+    assert first["recording"]["sha256"] != second["recording"]["sha256"], (first, second)
+
+
+def verify_snakes():
+    for match_id, survivor, moves in (
+        (8, 1, ("stay", "north", "south", "east")),
+        (9, 2, ("north", "stay", "south", "east")),
+    ):
+        outcome = match(match_id, list(map(constant_move, moves)), game="snakes")
+        replay = verify_good(outcome, game="snakes", turns=16)
+        placements = replay["placements"]
+        assert placements[0]["place"] == 1, placements
+        assert [seat["seat"] for seat in placements if seat["alive"]] == [survivor], placements
+        snakes = replay["frames"][-1]["snakes"]
+        assert all(snake["death"]["cause"] == "wall" for snake in snakes if not snake["alive"]), snakes
+        print(f"Snake Arena match {match_id}: seat {survivor} won after {replay['turns']} turns")
 
 
 def run():
@@ -156,7 +194,7 @@ def run():
         {"seat": 2, "turn": 1, "code": "bot_error"},
         {"seat": 3, "turn": 1, "code": "output_limit"},
     ], failures
-    verify_replay(failures)
+    verify_replay(failures, "depot_dash")
 
     rejected = match(4, ["def decide(\n"], sandbox=True)
     assert rejected["status"] == "rejected", rejected
@@ -169,6 +207,8 @@ def run():
     assert rejected["status"] == "rejected", rejected
     assert rejected["validation"]["code"] == "timeout", rejected
     verify_good(match(3, SOURCES))
+    verify_depot_dash()
+    verify_snakes()
     assert request("/health") is None
     print("Container integration passed")
 

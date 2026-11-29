@@ -5,5 +5,7 @@
 !bot_wrapper.py
 !src/
 !src/**
+!samples/
+!samples/depot_dash.py
 !tests/
 !tests/container.py

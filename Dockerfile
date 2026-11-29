@@ -77,6 +77,7 @@ USER root
 RUN apt-get update && apt-get install -y --no-install-recommends python3 \
     && rm -rf /var/lib/apt/lists/*
 COPY tests/container.py /tests/container.py
+COPY samples/depot_dash.py /tests/depot_dash.py
 USER 65532:65532
 ENTRYPOINT ["/usr/bin/python3", "/tests/container.py"]
 CMD []
