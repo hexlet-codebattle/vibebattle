@@ -10,31 +10,18 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::HashMap,
-    fs,
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{ChildStdin, ChildStdout, Command},
-    sync::Semaphore,
-    time::{timeout, timeout_at, Instant},
-};
+use tokio::{sync::Semaphore, time::Instant};
 use vibebattle::{
     recording, simulate_builtins, timeline, Arena, Game as Kind, MAX_TURNS, RULES_VERSION,
     SANDBOX_TURNS, SEATS,
 };
 
-const WRAPPER: &str = include_str!("../bot_wrapper.py");
-const SECCOMP: &str = include_str!("../sandbox-seccomp.json");
-const LABEL: &str = "org.codebattle.vibebattle";
+mod sandbox;
+
+use sandbox::Bot;
+
 /// Largest source a profile may allow, and the highest line an error can point at.
 const MAX_SOURCE_LINES: usize = 1024;
 type ApiError = (StatusCode, Json<Value>);
@@ -51,12 +38,8 @@ fn digest(bytes: &[u8]) -> String {
 /// recording go back in the same response. Codebattle stores everything.
 struct Service {
     token: String,
-    image: String,
-    seccomp: PathBuf,
     /// Concurrent matches; a full runner answers 429.
     slots: Arc<Semaphore>,
-    /// Makes sandbox names unique when the same match is retried while an old attempt cleans up.
-    attempts: AtomicU64,
 }
 type App = Arc<Service>;
 
@@ -253,13 +236,11 @@ async fn run(
         )
             .into_response()),
     };
-    let attempt = app.attempts.fetch_add(1, Ordering::Relaxed);
-    let name = format!("{id}-{attempt}");
     let service = app.clone();
     // A separate task finishes the match and its cleanup even if the caller hangs up.
     let played = tokio::spawn(async move {
         let _permit = permit;
-        play(&service, &name, &spec)
+        play(&service, &spec)
             .await
             .map(|outcome| (outcome, spec.game()))
     })
@@ -309,209 +290,24 @@ async fn decode(
         .map_err(|_| err(StatusCode::UNPROCESSABLE_ENTITY, "invalid_recording"))
 }
 
-struct Bot {
-    name: String,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-    process: tokio::process::Child,
-}
-impl Bot {
-    async fn open(
-        app: &Service,
-        name: String,
-        l: &Limits,
-        startup: Instant,
-        deadline: Instant,
-    ) -> Result<Self, ()> {
-        let cpu = l.cpu_budget_ms / 1000;
-        let created = timeout_at(
-            startup,
-            Command::new("docker")
-                .kill_on_drop(true)
-                .args([
-                    "create",
-                    "--runtime=runsc",
-                    "--network=none",
-                    "--read-only",
-                    "--cap-drop=ALL",
-                    "--security-opt=no-new-privileges=true",
-                    "--ipc=private",
-                    "--user=65532:65532",
-                    "--security-opt",
-                    &format!("seccomp={}", app.seccomp.display()),
-                    "--ulimit",
-                    &format!("cpu={cpu}:{cpu}"),
-                    // runsc needs enough host threads to start its Sentry and gofer.
-                    "--pids-limit=64",
-                    "--log-driver=none",
-                    "--pull=never",
-                    "--interactive",
-                    "--name",
-                    &name,
-                    "--label",
-                    LABEL,
-                    "--memory",
-                    &l.guest_memory_bytes.to_string(),
-                    "--memory-swap",
-                    &l.guest_memory_bytes.to_string(),
-                    "--cpus",
-                    "1",
-                    "--tmpfs",
-                    &format!("/tmp:rw,noexec,nosuid,nodev,size={}", l.scratch_bytes),
-                    "--entrypoint",
-                    "python3",
-                    &app.image,
-                    "-I",
-                    "-B",
-                    "-u",
-                    "-c",
-                    WRAPPER,
-                ])
-                .output(),
-        )
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?;
-        if !created.status.success() {
-            return Err(());
-        }
-        // This process survives referee cancellation and never receives bot input.
-        let watchdog = std::process::Command::new(std::env::current_exe().map_err(|_| ())?)
-            .args([
-                "--watchdog",
-                &name,
-                &deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .to_string(),
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        match watchdog {
-            Ok(mut child) => {
-                tokio::task::spawn_blocking(move || {
-                    let _ = child.wait();
-                });
-            }
-            Err(_) => {
-                let _ = cleanup(&name).await;
-                return Err(());
-            }
-        }
-        let mut process = Command::new("docker")
-            .args(["start", "--attach", "--interactive", &name])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|_| ())?;
-        let input = process.stdin.take().ok_or(())?;
-        let output = BufReader::new(process.stdout.take().ok_or(())?);
-        Ok(Self {
-            name,
-            input,
-            output,
-            process,
-        })
-    }
-
-    async fn exchange(
-        &mut self,
-        value: Value,
-        cap: usize,
-        deadline: Instant,
-    ) -> Result<Value, &'static str> {
-        timeout_at(deadline, async {
-            let bytes = serde_json::to_vec(&value).map_err(|_| "invalid_input")?;
-            self.input
-                .write_all(&bytes)
-                .await
-                .map_err(|_| "bot_exited")?;
-            self.input
-                .write_all(b"\n")
-                .await
-                .map_err(|_| "bot_exited")?;
-            let mut line = Vec::new();
-            loop {
-                let bytes = self.output.fill_buf().await.map_err(|_| "bot_exited")?;
-                if bytes.is_empty() {
-                    return Err("bot_exited");
-                }
-                let end = bytes.iter().position(|&b| b == b'\n');
-                let count = end.map_or(bytes.len(), |i| i + 1);
-                if line.len() + count > cap {
-                    return Err("output_limit");
-                }
-                line.extend_from_slice(&bytes[..count]);
-                self.output.consume(count);
-                if end.is_some() {
-                    break;
-                }
-            }
-            serde_json::from_slice(&line).map_err(|_| "invalid_action")
-        })
-        .await
-        .map_err(|_| "timeout")?
-    }
-
-    async fn close(mut self) -> bool {
-        drop(self.input);
-        let _ = timeout(Duration::from_millis(250), self.process.wait()).await;
-        let result = cleanup(&self.name).await;
-        let _ = self.process.kill().await;
-        if !result {
-            eprintln!("Could not confirm removal of {}", self.name);
-        }
-        result
-    }
-}
-
-async fn cleanup(name: &str) -> bool {
-    timeout(Duration::from_secs(8), async {
-        if Command::new("docker")
-            .kill_on_drop(true)
-            .args(["rm", "-f", name])
-            .output()
-            .await?
-            .status
-            .success()
-        {
-            return Ok::<_, std::io::Error>(true);
-        }
-        let filter = if name.starts_with("vibebattle-") {
-            format!("name=^/{name}$")
-        } else {
-            format!("id={name}")
-        };
-        let remaining = Command::new("docker")
-            .kill_on_drop(true)
-            .args(["ps", "-aq", "--no-trunc", "--filter", &filter])
-            .output()
-            .await?;
-        Ok(remaining.status.success() && remaining.stdout.is_empty())
-    })
-    .await
-    .is_ok_and(|r| r.unwrap_or(false))
-}
-
 fn bot_error(value: &Value, fallback: &str) -> Value {
     let code = match value["error"].as_str() {
         Some("syntax_error") => "syntax_error",
         Some("load_error") => "load_error",
         Some("missing_entry_point") => "missing_entry_point",
         Some("bot_error") => "bot_error",
+        Some("timeout") => "timeout",
+        Some("output_limit") => "output_limit",
+        Some("bot_exited") => "bot_exited",
         _ => fallback,
     };
     json!({"status":"failed","code":code,"line":value["line"].as_u64().filter(|&n| n <= MAX_SOURCE_LINES as u64)})
 }
 
-async fn play(app: &Service, id: &str, spec: &Spec) -> Result<(Value, Option<Vec<u8>>), ()> {
+async fn play(app: &Service, spec: &Spec) -> Result<(Value, Option<Vec<u8>>), ()> {
     let deadline = Instant::now() + Duration::from_millis(spec.limits.match_wall_ms);
     let mut bots: [Option<Bot>; 4] = [None, None, None, None];
-    let result = simulate(app, id, spec, deadline, &mut bots).await;
+    let result = simulate(app, spec, deadline, &mut bots).await;
     let [mut a, mut b, mut c, mut d] = bots;
     let (a, b, c, d) = tokio::join!(
         close_slot(app, &mut a),
@@ -525,7 +321,6 @@ async fn play(app: &Service, id: &str, spec: &Spec) -> Result<(Value, Option<Vec
 
 async fn simulate(
     app: &Service,
-    id: &str,
     spec: &Spec,
     deadline: Instant,
     bots: &mut [Option<Bot>; 4],
@@ -538,19 +333,12 @@ async fn simulate(
     let mut highlights = vec![];
     let mut validation = json!({"status":"passed"});
     let mut stopped = [false; 4];
-    let boot = spec.seats.iter().enumerate().map(|(i, seat)| async move {
+    let boot = spec.seats.iter().map(|seat| async move {
         match seat {
             Seat::Submission { source_code, .. } => {
                 let end = deadline
                     .min(Instant::now() + Duration::from_millis(spec.limits.startup_wall_ms));
-                let mut bot = Bot::open(
-                    app,
-                    format!("vibebattle-{id}-{}", i + 1),
-                    &spec.limits,
-                    end,
-                    deadline,
-                )
-                .await?;
+                let mut bot = Bot::open(&spec.limits).map_err(|_| ())?;
                 let ready = bot
                     .exchange(json!({"source":source_code}), spec.limits.action_bytes, end)
                     .await;
@@ -668,6 +456,9 @@ async fn decide(
         .ok_or("bot_exited")?
         .exchange(input, spec.limits.action_bytes, deadline)
         .await?;
+    if reply["error"] == "bot_error" {
+        return Err("bot_error");
+    }
     spec.game()
         .and_then(|game| game.parse_action(&reply))
         .ok_or("invalid_action")
@@ -688,45 +479,16 @@ async fn launch() -> Result<(), Box<dyn std::error::Error>> {
     if token.len() < 32 {
         return Err("VIBE_RUNNER_TOKEN requires at least 32 bytes".into());
     }
-    let image = std::env::var("VIBE_BOT_IMAGE")?;
-    if !image.split_once("@sha256:").is_some_and(|(name, hash)| {
-        !name.starts_with('-') && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
-    }) {
-        return Err("VIBE_BOT_IMAGE must be pinned by digest".into());
+    let slots = std::env::var("VIBE_MATCH_SLOTS")
+        .unwrap_or_else(|_| "4".into())
+        .parse::<usize>()?;
+    if !(1..=4).contains(&slots) {
+        return Err("VIBE_MATCH_SLOTS must be between 1 and 4".into());
     }
-    let runtime = Command::new("docker")
-        .args(["info", "--format", "{{json .Runtimes}}"])
-        .output()
-        .await?;
-    if !runtime.status.success()
-        || !serde_json::from_slice::<Value>(&runtime.stdout)?
-            .get("runsc")
-            .is_some()
-    {
-        return Err("Docker with the gVisor runsc runtime is required".into());
-    }
-    let stale = Command::new("docker")
-        .args(["ps", "-aq", "--filter", &format!("label={LABEL}")])
-        .output()
-        .await?;
-    if !stale.status.success() {
-        return Err("could not reconcile sandbox state".into());
-    }
-    for name in String::from_utf8(stale.stdout)?.split_whitespace() {
-        if !cleanup(name).await {
-            return Err("could not remove stale sandbox".into());
-        }
-    }
-    // Docker reads the seccomp policy from a file; nothing else touches the disk.
-    let seccomp =
-        std::env::temp_dir().join(format!("vibebattle-seccomp-{}.json", std::process::id()));
-    fs::write(&seccomp, SECCOMP)?;
+    sandbox::check().await?;
     let app = Arc::new(Service {
         token,
-        image,
-        seccomp,
-        slots: Arc::new(Semaphore::new(4)),
-        attempts: AtomicU64::new(0),
+        slots: Arc::new(Semaphore::new(slots)),
     });
     let routes = Router::new()
         .route(
@@ -787,27 +549,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.get(1).is_some_and(|s| s == "--simulate") {
         return simulate_command(&args[2..]);
     }
-    if args.get(1).is_some_and(|s| s == "--watchdog") {
-        let name = args
-            .get(2)
-            .filter(|s| {
-                s.starts_with("vibebattle-")
-                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-            .ok_or("invalid container")?;
-        let delay = args
-            .get(3)
-            .ok_or("missing deadline")?
-            .parse::<u64>()?
-            .min(20000);
-        tokio::time::sleep(Duration::from_millis(delay)).await;
-        for _ in 0..4 {
-            if cleanup(name).await {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        return Ok(());
+    if args.get(1).is_some_and(|s| s == "--check-sandbox") {
+        return sandbox::check().await;
     }
     launch().await
 }
@@ -928,10 +671,7 @@ mod tests {
     fn service() -> App {
         Arc::new(Service {
             token: "test".to_owned(),
-            image: String::new(),
-            seccomp: PathBuf::new(),
             slots: Arc::new(Semaphore::new(1)),
-            attempts: AtomicU64::new(0),
         })
     }
 

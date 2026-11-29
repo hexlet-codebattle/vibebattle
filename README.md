@@ -1,27 +1,26 @@
 # VibeBattle
 
-VibeBattle is the Rust server that runs bot matches in gVisor sandboxes and produces replays for [Codebattle](https://github.com/hexlet-codebattle/codebattle).
+VibeBattle is the Rust server that runs Python bot matches and produces replays for [Codebattle](https://github.com/hexlet-codebattle/codebattle).
 
 ## Development
 
 Run `mise install` to set up Rust, then use `mise run test` and `mise run build`. Run `mise tasks` to see the available commands.
 
-Start the server with `mise run start`. On Linux, configure Docker with the gVisor `runsc` runtime and pre-pull `python:3.13-alpine`. On macOS, start a Podman machine and install `jq`.
+Run `mise run test-container` to build the image and exercise real Python matches inside a test container. Use `CONTAINER_ENGINE=podman` for Podman. Run `mise run start` to start the published image locally.
 
 ## Deployment
 
 GitHub Actions publishes [the container image](https://github.com/hexlet-codebattle/vibebattle/pkgs/container/vibebattle) to GHCR for Linux on AMD64 and ARM64. Macs run it through a Linux VM.
 
-On a dedicated Docker worker with gVisor, pre-pull the Python image pinned by `VIBE_BOT_IMAGE` and export that digest reference and a random `VIBE_RUNNER_TOKEN` of at least 32 bytes. Configure Codebattle with the same token and the runner URL.
+The image includes CPython 3.13. Each bot runs as a separate Wasmtime process with bounded memory, CPU time, and turn time. Bots receive game observations and read-only Python libraries. Native extensions, subprocesses, and network access are unavailable. A failed bot forfeits its seat in a ranked match.
 
 ```sh
-docker run --rm --init -p 127.0.0.1:4007:4007 \
-  -v /var/run/docker.sock:/var/run/docker.sock \
-  -e VIBE_RUNNER_TOKEN -e VIBE_BOT_IMAGE \
+docker run --rm --init --read-only --cap-drop ALL -p 127.0.0.1:4007:4007 \
+  -e VIBE_RUNNER_TOKEN \
   ghcr.io/hexlet-codebattle/vibebattle:latest
 ```
 
-Keep the worker unavailable after a container exit until the restarted server has cleaned up stale sandboxes and passed its health check.
+For Kubernetes, run the replicas behind an internal Service and use `GET /health` for readiness. Set a random `VIBE_RUNNER_TOKEN` of at least 32 bytes via a Secret and share it with Codebattle. Start with `VIBE_MATCH_SLOTS=1` per replica. Run as non-root with a read-only root filesystem and set CPU and memory limits for four bots plus the runner.
 
 ## License
 

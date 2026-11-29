@@ -38,6 +38,10 @@ run = "wasm-bindgen --target web --no-typescript --out-dir target/viewer target/
 description = "Run the Rust tests"
 run = "cargo test --locked"
 
+[tasks.test-container]
+description = "Build the image and run API integration tests with real Python bots"
+run = "bash scripts/test-container.sh"
+
 [tasks.fmt-check]
 description = "Check Rust formatting"
 run = "cargo fmt --all -- --check"

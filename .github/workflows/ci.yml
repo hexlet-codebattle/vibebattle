@@ -44,6 +44,9 @@ jobs:
       - name: Compile the browser replay decoder
         run: mise run wasm-build
 
+      - name: Test real Python matches in the runner container
+        run: mise run test-container
+
   publish-image:
     name: Publish multi-platform image
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
