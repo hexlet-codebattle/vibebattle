@@ -23,6 +23,7 @@ RUN set -eu; \
 
 FROM docker:29-cli
 COPY --from=build /vibebattle /usr/local/bin/vibebattle
+COPY LICENSE /usr/share/doc/vibebattle/LICENSE
 RUN vibebattle --simulate snakes 42 /tmp/smoke.vibe \
     && test -s /tmp/smoke.vibe \
     && rm /tmp/smoke.vibe /tmp/smoke.vibe.json

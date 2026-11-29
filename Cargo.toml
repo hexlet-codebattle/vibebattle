@@ -2,6 +2,7 @@
 name = "vibebattle"
 version = "0.1.0"
 edition = "2021"
+license = "AGPL-3.0-only"
 
 # The browser decoder is built as a cdylib only for wasm32 (`mise run wasm`), so native and
 # Linux musl builds don't warn about an unsupported crate type.

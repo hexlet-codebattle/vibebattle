@@ -1,6 +1,7 @@
 *
 !Cargo.toml
 !Cargo.lock
+!LICENSE
 !bot_wrapper.py
 !sandbox-seccomp.json
 !src/
